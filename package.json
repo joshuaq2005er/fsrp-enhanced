@@ -1,1 +1,0 @@
-{"name":"fsrp-portal","version":"1.0.0","type":"module","scripts":{"start":"node server.js"},"dependencies":{"express":"^4.21.2","express-session":"^1.18.1","discord.js":"^14.19.3","@aws-sdk/client-s3":"^3.750.0","@aws-sdk/s3-request-presigner":"^3.750.0","pg":"^8.13.3","connect-pg-simple":"^10.0.0","dotenv":"^16.4.7"}}

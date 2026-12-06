@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express from 'express'; import session from 'express-session'; import pg from 'pg'; import connectPg from 'connect-pg-simple'; import {randomUUID,randomBytes} from 'node:crypto'; import {Client,GatewayIntentBits} from 'discord.js'; import {S3Client,PutObjectCommand,GetObjectCommand,HeadObjectCommand} from '@aws-sdk/client-s3'; import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
+import express from 'express'; import session from 'express-session'; import pg from 'pg'; import connectPg from 'connect-pg-simple'; import {randomUUID,randomBytes} from 'node:crypto'; import {Client,GatewayIntentBits} from 'discord.js'; import {S3Client,PutObjectCommand,GetObjectCommand,HeadObjectCommand,DeleteObjectCommand} from '@aws-sdk/client-s3'; import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
 const E=process.env; for(const k of ['BASE_URL','DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET','OWNER_ID','SESSION_SECRET','DATABASE_URL','S3_BUCKET']) if(!E[k]) throw Error('Missing '+k);
 const pool=new pg.Pool({connectionString:E.DATABASE_URL}); const q=(s,p=[])=>pool.query(s,p); const app=express(); app.set('trust proxy',1); app.use(express.json({limit:'64kb'}));
 await q(`CREATE TABLE IF NOT EXISTS people(id text PRIMARY KEY, username text NOT NULL, display text, roblox text DEFAULT '', callsign text DEFAULT '', dept text DEFAULT 'CIV', rank text DEFAULT 'Member', archived boolean DEFAULT false); CREATE TABLE IF NOT EXISTS evidence(id uuid PRIMARY KEY, author text REFERENCES people(id), dept text, title text, tags text, kind text, created timestamptz DEFAULT now(), archived boolean DEFAULT false, ready boolean DEFAULT false, object_key text, mime text); CREATE TABLE IF NOT EXISTS audit(id bigserial PRIMARY KEY, actor text, action text, target text, created timestamptz DEFAULT now());`);
@@ -29,11 +29,32 @@ app.post('/api/owners',route(async(r,s)=>{if(r.u.id!==E.OWNER_ID)return s.sendSt
 app.get('/api/join',route(async(r,s)=>{const rows=(await q(`SELECT j.*,p.username,p.display FROM join_requests j JOIN people p ON p.id=j.applicant WHERE j.applicant=$1 OR $2 OR j.dept=ANY($3::text[]) ORDER BY j.created DESC LIMIT 200`,[r.u.id,admin(r.u),departments.filter(d=>canManage(r.u,d))])).rows;s.json(rows)}));
 app.post('/api/join',route(async(r,s)=>{const b=r.body;if(!departments.includes(b.dept)||has(r.u,b.dept)||admin(r.u)||!safe(b.note,1000).trim()||!safe(b.roblox,80).trim())return s.sendStatus(400);try{await q('INSERT INTO join_requests(id,applicant,dept,roblox,note) VALUES($1,$2,$3,$4,$5)',[randomUUID(),r.u.id,b.dept,safe(b.roblox,80),safe(b.note,1000)]);await audit(r.u.id,'join request',b.dept);s.sendStatus(201)}catch(e){if(e.code==='23505')return s.status(409).send('Pending request exists');throw e}}));
 app.post('/api/join/:id/review',route(async(r,s)=>{const b=r.body;if(!['approved','denied'].includes(b.status)||!safe(b.reason,500).trim())return s.sendStatus(400);const c=await pool.connect();try{await c.query('BEGIN');const j=(await c.query('SELECT * FROM join_requests WHERE id=$1 FOR UPDATE',[r.params.id])).rows[0];if(!j||!canManage(r.u,j.dept)||j.applicant===E.OWNER_ID||j.status!=='pending'){await c.query('ROLLBACK');return s.sendStatus(403)}if(b.status==='approved'){if(!junior[j.dept].includes(b.rank)){await c.query('ROLLBACK');return s.sendStatus(400)}const a=await c.query(`INSERT INTO memberships(person,dept,rank) SELECT id,$1,$2 FROM people WHERE id=$3 AND archived=false AND NOT EXISTS(SELECT 1 FROM portal_owners WHERE id=$3) ON CONFLICT DO NOTHING`,[j.dept,b.rank,j.applicant]);if(!a.rowCount){await c.query('ROLLBACK');return s.sendStatus(409)}await c.query('UPDATE people SET roblox=$2 WHERE id=$1',[j.applicant,j.roblox])}await c.query('UPDATE join_requests SET status=$2,reason=$3,reviewer=$4 WHERE id=$1',[j.id,b.status,safe(b.reason,500),r.u.id]);await c.query('INSERT INTO audit(actor,action,target) VALUES($1,$2,$3)',[r.u.id,'join '+b.status,j.id]);await c.query('COMMIT');s.sendStatus(204)}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}));
-app.get('/api/evidence',route(async(r,s)=>{const rows=(await q('SELECT e.*,p.username,p.display,p.roblox FROM evidence e JOIN people p ON p.id=e.author LEFT JOIN memberships m ON m.person=e.author AND m.dept=e.dept WHERE ready=true ORDER BY created DESC')).rows;let terms=String(r.query.q||'').toLowerCase().split(/\s+/).filter(Boolean);s.json(rows.filter(x=>view(r.u,x)&&terms.every(t=>Object.values(x).join(' ').toLowerCase().includes(t))&&(!r.query.from||x.created.toISOString().slice(0,10)>=r.query.from)&&(!r.query.to||x.created.toISOString().slice(0,10)<=r.query.to)&&(!r.query.status||r.query.status==='all'||x.archived===(r.query.status==='archived'))));}));
+// Delete active and archived recordings after 14 days. Retry storage failures.
+let retentionRunning=false,lastRetentionRun=0;
+async function purgeExpiredEvidence(){
+ if(retentionRunning||Date.now()-lastRetentionRun<60000)return;
+ retentionRunning=true;lastRetentionRun=Date.now();
+ try{
+  const expired=(await q("SELECT id,object_key FROM evidence WHERE created <= now()-interval '14 days' ORDER BY created LIMIT 200")).rows;
+  for(const item of expired){
+   try{
+    if(!/^evidence\/[0-9a-f-]{36}\.webm$/i.test(item.object_key||''))throw Error('Unexpected evidence key');
+    await s3.send(new DeleteObjectCommand({Bucket:E.S3_BUCKET,Key:item.object_key}));
+    await q('DELETE FROM evidence WHERE id=$1',[item.id]);
+   }catch(e){console.error('Evidence retention failed:',item.id,e.name);}
+  }
+ }catch(e){console.error('Evidence retention scan failed:',e.name);}
+ finally{retentionRunning=false;}
+}
+void purgeExpiredEvidence();
+setInterval(()=>void purgeExpiredEvidence(),60000).unref();
+app.use((req,res,next)=>{void purgeExpiredEvidence();next();});
+
+app.get('/api/evidence',route(async(r,s)=>{const rows=(await q("SELECT e.*,p.username,p.display,p.roblox FROM evidence e JOIN people p ON p.id=e.author LEFT JOIN memberships m ON m.person=e.author AND m.dept=e.dept WHERE ready=true AND e.created > now()-interval '14 days' ORDER BY created DESC")).rows;let terms=String(r.query.q||'').toLowerCase().split(/\s+/).filter(Boolean);s.json(rows.filter(x=>view(r.u,x)&&terms.every(t=>Object.values(x).join(' ').toLowerCase().includes(t))&&(!r.query.from||x.created.toISOString().slice(0,10)>=r.query.from)&&(!r.query.to||x.created.toISOString().slice(0,10)<=r.query.to)&&(!r.query.status||r.query.status==='all'||x.archived===(r.query.status==='archived'))));}));
 app.post('/api/evidence',route(async(r,s)=>{const b=r.body;if(!['bodycam','rto'].includes(b.kind)||!['video/webm','audio/webm'].includes(b.mime)||b.consent!==true)return s.sendStatus(400);const d=b.kind==='rto'?'CIV':b.dept;if(b.kind==='bodycam'&&(!departments.includes(d)||(!admin(r.u)&&!has(r.u,d))))return s.sendStatus(403);const id=randomUUID(),key='evidence/'+id+'.webm';await q('INSERT INTO evidence(id,author,dept,title,tags,kind,object_key,mime) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,r.u.id,d,safe(b.title),safe(b.tags,1000),b.kind,key,b.mime]);s.json({id,url:'/api/evidence/'+id+'/upload'});}));
 // Authenticated same-origin upload: avoids browser-to-storage CORS and presigned PUT incompatibilities.
 app.put('/api/evidence/:id/upload',express.raw({type:['video/webm','audio/webm'],limit:'45mb'}),route(async(r,s)=>{
- const x=(await q('SELECT * FROM evidence WHERE id=$1 AND author=$2 AND ready=false',[r.params.id,r.u.id])).rows[0];
+ const x=(await q("SELECT * FROM evidence WHERE id=$1 AND author=$2 AND ready=false AND created > now()-interval '14 days'",[r.params.id,r.u.id])).rows[0];
  if(!x)return s.status(404).json({error:'Recording not found or already saved'});
  if(x.kind==='bodycam'&&!admin(r.u)&&!has(r.u,x.dept))return s.sendStatus(403);
  if(!Buffer.isBuffer(r.body)||!r.body.length||r.get('content-type')!==x.mime||r.body.length>45*1024*1024)return s.status(400).json({error:'Invalid recording or file exceeds 45 MB'});
@@ -41,11 +62,40 @@ app.put('/api/evidence/:id/upload',express.raw({type:['video/webm','audio/webm']
  catch(e){const code=String(e.name||'StorageError').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,60);console.error('Evidence storage PUT failed:',code,e.$metadata?.httpStatusCode||'');return s.status(502).json({error:code==='NoSuchBucket'?'Storage bucket not found. Check the private Supabase bucket name and Render S3_BUCKET setting.':'Storage upload failed: '+code});}
  await q('UPDATE evidence SET ready=true WHERE id=$1',[x.id]);await audit(r.u.id,'recording uploaded',x.id);s.sendStatus(204);
 }));
-app.post('/api/evidence/:id/finish',route(async(r,s)=>{const x=(await q('SELECT * FROM evidence WHERE id=$1 AND author=$2',[r.params.id,r.u.id])).rows[0];if(!x)return s.sendStatus(404);const h=await s3.send(new HeadObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}));if(!h.ContentLength)return s.sendStatus(400);await q('UPDATE evidence SET ready=true WHERE id=$1',[x.id]);await audit(r.u.id,'recording uploaded',x.id);s.sendStatus(204);}));
-app.get('/api/evidence/:id/play',route(async(r,s)=>{const x=(await q('SELECT * FROM evidence WHERE id=$1 AND ready=true',[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);await audit(r.u.id,'recording accessed',x.id);s.json({url:await getSignedUrl(s3,new GetObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}),{expiresIn:900})});}));
-app.get('/api/evidence/:id/download',route(async(r,s)=>{const x=(await q('SELECT * FROM evidence WHERE id=$1 AND ready=true',[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);const obj=await s3.send(new GetObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}));await audit(r.u.id,'recording downloaded',x.id);s.set('Cache-Control','private, no-store');s.attachment('FSRP-'+x.kind+'-'+x.id+'.webm');s.type(x.mime);obj.Body.on('error',()=>s.destroy());obj.Body.pipe(s)}));
-app.patch('/api/evidence/:id',route(async(r,s)=>{const x=(await q('SELECT * FROM evidence WHERE id=$1 AND ready=true',[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);await q('UPDATE evidence SET archived=$2 WHERE id=$1',[x.id,r.body.archived===true]);await audit(r.u.id,r.body.archived?'archived':'restored',x.id);s.sendStatus(204);}));
+app.post('/api/evidence/:id/finish',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND author=$2 AND created > now()-interval '14 days'",[r.params.id,r.u.id])).rows[0];if(!x)return s.sendStatus(404);const h=await s3.send(new HeadObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}));if(!h.ContentLength)return s.sendStatus(400);await q('UPDATE evidence SET ready=true WHERE id=$1',[x.id]);await audit(r.u.id,'recording uploaded',x.id);s.sendStatus(204);}));
+app.get('/api/evidence/:id/play',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '14 days'",[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);await audit(r.u.id,'recording accessed',x.id);s.json({url:await getSignedUrl(s3,new GetObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}),{expiresIn:900})});}));
+app.get('/api/evidence/:id/download',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '14 days'",[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);const obj=await s3.send(new GetObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}));await audit(r.u.id,'recording downloaded',x.id);s.set('Cache-Control','private, no-store');s.attachment('FSRP-'+x.kind+'-'+x.id+'.webm');s.type(x.mime);obj.Body.on('error',()=>s.destroy());obj.Body.pipe(s)}));
+app.patch('/api/evidence/:id',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '14 days'",[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);await q('UPDATE evidence SET archived=$2 WHERE id=$1',[x.id,r.body.archived===true]);await audit(r.u.id,r.body.archived?'archived':'restored',x.id);s.sendStatus(204);}));
 app.get('/api/audit',async(r,s)=>{if(!admin(r.u))return s.sendStatus(403);s.json((await q('SELECT * FROM audit ORDER BY created DESC LIMIT 500')).rows);});
+
+// Owner-only manual deletion, with three sequential server-validated confirmations.
+const deletionChallenges=new Map();
+const deletionChallengeKey=r=>r.sessionID+':'+r.params.id;
+app.post('/api/evidence/:id/delete-confirm',route(async(r,s)=>{
+ if(!owner(r.u))return s.sendStatus(403);
+ if(!/^[0-9a-f-]{36}$/i.test(r.params.id))return s.sendStatus(400);
+ const now=Date.now();for(const [k,v] of deletionChallenges)if(v.expires<=now)deletionChallenges.delete(k);
+ const key=deletionChallengeKey(r),b=r.body||{};
+ if(b.stage===1&&b.confirm===true){
+  const row=(await q('SELECT id FROM evidence WHERE id=$1 AND ready=true',[r.params.id])).rows[0];if(!row)return s.sendStatus(404);
+  if(deletionChallenges.size>=500&&!deletionChallenges.has(key))return s.sendStatus(503);
+  const token=randomBytes(24).toString('hex');deletionChallenges.set(key,{token,stage:1,actor:r.u.id,expires:now+300000});return s.json({token});
+ }
+ const c=deletionChallenges.get(key);
+ if(!c||c.actor!==r.u.id||c.expires<=now||c.token!==b.token||c.stage!==1||b.stage!==2||b.acknowledge!==true)return s.sendStatus(403);
+ c.stage=2;c.token=randomBytes(24).toString('hex');s.json({token:c.token});
+}));
+app.delete('/api/evidence/:id',route(async(r,s)=>{
+ if(!owner(r.u))return s.sendStatus(403);
+ const key=deletionChallengeKey(r),c=deletionChallenges.get(key),b=r.body||{};
+ if(!c||c.actor!==r.u.id||c.expires<=Date.now()||c.stage!==2||c.token!==b.token||b.stage!==3||b.confirmation!=='DELETE')return s.sendStatus(403);
+ deletionChallenges.delete(key);
+ const x=(await q('SELECT * FROM evidence WHERE id=$1 AND ready=true',[r.params.id])).rows[0];if(!x)return s.sendStatus(404);
+ if(!/^evidence\/[0-9a-f-]{36}\.webm$/i.test(x.object_key||''))return s.sendStatus(409);
+ try{await s3.send(new DeleteObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}));}
+ catch(e){console.error('Manual evidence deletion failed:',e.name);return s.status(502).json({error:'Cloud deletion failed; try again'});}
+ const db=await pool.connect();try{await db.query('BEGIN');const result=await db.query('DELETE FROM evidence WHERE id=$1 RETURNING id',[x.id]);if(result.rowCount)await db.query('INSERT INTO audit(actor,action,target) VALUES($1,$2,$3)',[r.u.id,'permanent recording deletion',x.id]);await db.query('COMMIT');}catch(e){await db.query('ROLLBACK');throw e;}finally{db.release();}s.sendStatus(204);
+}));
 
 // Shared roleplay radio: opt-in, short push-to-talk clips, no background microphone capture.
 // Recent clips are relayed from bounded RAM; archive copies use the private evidence bucket.

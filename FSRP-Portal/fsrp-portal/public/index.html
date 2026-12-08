@@ -174,7 +174,7 @@ async function radio(){
 
 // Live countdown; one timer per library view, cleared when navigating away.
 function retentionTimer(card,created){
- const expiry=Date.parse(created)+14*86400000, box=el('div',undefined,card);box.className='retention';
+ const expiry=Date.parse(created)+6*86400000, box=el('div',undefined,card);box.className='retention';
  el('span','◷ Auto-deletes in',box);let text=el('strong','',box);box.title='Expires '+new Date(expiry).toLocaleString()+' · Save to PC to keep a copy.';
  const tick=()=>{let seconds=Math.max(0,Math.ceil((expiry-Date.now())/1000));box.classList.toggle('urgent',seconds<86400);text.textContent=seconds?Math.floor(seconds/86400)+'d '+String(Math.floor(seconds/3600)%24).padStart(2,'0')+'h '+String(Math.floor(seconds/60)%60).padStart(2,'0')+'m '+String(seconds%60).padStart(2,'0')+'s':'Expired';if(!seconds){for(const b of card.querySelectorAll('button'))b.disabled=true;for(const a of card.querySelectorAll('a'))a.removeAttribute('href');}};
  tick();return tick;

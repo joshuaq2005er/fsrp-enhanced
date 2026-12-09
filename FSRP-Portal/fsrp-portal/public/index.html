@@ -143,7 +143,107 @@ async function department(d){
  if(d==='CIV'){if(me.admin||member(d))card(g,'Radio','Join a civilian radio channel',radio);card(g,'My recordings','Listen to saved radio transmissions',()=>evidence(d));if(!me.admin)card(g,'Join a department','Request access to FHP, HCSO or TPD',()=>requests());return;}
  if(junior[d]){if(me.admin||member(d))card(g,'Bodycam','Start or stop your Roblox bodycam',()=>record('bodycam',d));card(g,review(d)?'Bodycam recordings':'My bodycams',review(d)?'Search and watch departmental footage':'View your saved recordings',()=>evidence(d));if(manage(d)){let m=section('Command');card(m,'Members','Search, add and manage members',()=>directory(d));card(m,'Join requests','Approve or deny requests',()=>requests(d));}}
 }
-function record(kind,dept){if(recording)throw Error('A recording is already in progress');let p=page(kind==='bodycam'?'Bodycam':'RTO');let x=panel(p,'Ready to record');el('p',kind==='bodycam'?'Choose the Roblox application window only. Do not share an entire monitor or unrelated applications. Browser capture cannot enforce the application identity.':'Record your microphone with participant consent. Live shared radio channels are not available yet.',x);let title=field(x,'Incident title'),tags=field(x,'Tags, incident number, location');let label=el('label',undefined,x), consent=el('input',undefined,label);consent.type='checkbox';label.append(' I have informed all participants and obtained required consent.');let indicator=el('div','● STANDBY · 00:00:00',x);indicator.className='record-status';let ticker,started;let preview=el(kind==='bodycam'?'video':'audio',undefined,x);preview.playsInline=true;preview.muted=true;preview.autoplay=true;let start=btn(x,kind==='bodycam'?'Start Bodycam':'Start RTO',async()=>{if(!consent.checked)throw Error('Consent is required');stream=kind==='bodycam'?await navigator.mediaDevices.getDisplayMedia({video:{width:{ideal:640,max:640},height:{ideal:360,max:360},frameRate:{ideal:30,max:30}},audio:true}):await navigator.mediaDevices.getUserMedia({audio:true});if(kind==='bodycam'&&stream.getVideoTracks()[0]?.getSettings().displaySurface!=='window'){stream.getTracks().forEach(t=>t.stop());throw Error('Select a Roblox application window, not a screen or tab.')}let mime=kind==='bodycam'?'video/webm':'audio/webm';if(!MediaRecorder.isTypeSupported(mime)){stream.getTracks().forEach(t=>t.stop());throw Error('WebM recording is not supported by this browser');}preview.srcObject=stream;chunks=[];rec=new MediaRecorder(stream,{mimeType:mime,...(kind==='bodycam'?{videoBitsPerSecond:400000,audioBitsPerSecond:32000}:{})});let bytes=0;rec.ondataavailable=e=>{if(e.data.size){chunks.push(e.data);bytes+=e.data.size;if(bytes>=40*1024*1024&&rec.state==='recording')rec.stop()}};rec.onstop=async()=>{clearInterval(ticker);indicator.classList.remove('live');indicator.textContent='UPLOADING';stream.getTracks().forEach(t=>t.stop());preview.srcObject=null;stop.disabled=true;const blob=new Blob(chunks,{type:mime});saveLocal(x,blob,kind==='bodycam'?'bodycam':'radio');try{msg('Uploading recording…');let data=await api('evidence','POST',{kind,mime,dept,title:title.value||'Untitled recording',tags:tags.value,consent:true});let r=await fetch(data.url,{method:'PUT',headers:{'Content-Type':mime},body:blob});if(!r.ok){let info;try{info=await r.json()}catch{}throw Error(info?.error||'Cloud upload failed (HTTP '+r.status+')');}indicator.textContent='SAVED';msg('Recording saved to cloud storage.');}catch(e){msg(e.message+' — save your local backup.');indicator.textContent='UPLOAD FAILED';}finally{recording=false;start.disabled=false;}};rec.start(1000);recording=true;start.disabled=true;stop.disabled=false;started=Date.now();indicator.classList.add('live');const tick=()=>indicator.textContent='● REC · '+new Date(Date.now()-started).toISOString().slice(11,19);tick();ticker=setInterval(tick,1000);msg('● RECORDING — visible recording indicator');stream.getTracks().forEach(t=>t.onended=()=>{if(rec.state==='recording')rec.stop()});});start.className='record-start';let stop=btn(x,'Stop & upload',()=>{if(rec?.state==='recording')rec.stop()});stop.className='record-stop';stop.disabled=true;btn(x,'← Back to department',()=>department(dept));}
+function record(kind,dept){
+ if(recording)throw Error('A recording is already in progress');
+ const p=page(kind==='bodycam'?'Bodycam':'RTO'),x=panel(p,'Ready to record');
+ el('p',kind==='bodycam'?'Choose the Roblox application window only. Do not share an entire monitor or unrelated applications. The bodycam saves separate parts automatically while you record. Browser capture cannot enforce the application identity.':'Record your microphone with participant consent.',x);
+ const title=field(x,'Incident title'),tags=field(x,'Tags, incident number, location');
+ const label=el('label',undefined,x),consent=el('input',undefined,label);consent.type='checkbox';label.append(' I have informed all participants and obtained required consent.');
+ const indicator=el('div','● STANDBY · 00:00:00',x);indicator.className='record-status';
+ const details=el('p','Segments are uploaded at about 48 MB (50 MB maximum). Failed uploads can be saved to PC.',x);
+ const preview=el(kind==='bodycam'?'video':'audio',undefined,x);preview.playsInline=true;preview.muted=true;preview.autoplay=true;
+ const history=panel(p,'Session recordings');
+ const TARGET=48000000,MAX=50000000;
+ let active=null,starting=false;
+ const mime=kind==='bodycam'?'video/webm':'audio/webm';
+ const elapsed=ms=>{const sec=Math.max(0,Math.floor(ms/1000));return [Math.floor(sec/3600),Math.floor(sec/60)%60,sec%60].map(v=>String(v).padStart(2,'0')).join(':')};
+ const mb=n=>(n/1000000).toFixed(1)+' MB';
+ function render(s){
+  if(active!==s)return;
+  const stage=s.ending?'FINISHING / UPLOADING':'● REC';
+  indicator.textContent=stage+' · '+elapsed(Date.now()-s.started);
+  details.textContent='Part '+s.part+' · '+mb(s.bytes)+' / 50 MB · '+s.saved+' saved · '+s.pending+' pending · '+s.failed+' PC only';
+ }
+ function savePart(s,blob,part){
+  const card=panel(history,s.title+' · Part '+String(part).padStart(3,'0'));
+  const state=el('p',mb(blob.size)+' · Waiting to upload',card);
+  const backup=saveLocal(card,blob,kind==='bodycam'?'bodycam':'radio');
+  const url=backup.href; s.pending++;render(s);
+  s.queue=s.queue.then(async()=>{
+   try{
+    if(blob.size>MAX)throw Error('Part exceeds 50 MB');
+    state.textContent=mb(blob.size)+' · Uploading…';
+    const suffix=' · Part '+String(part).padStart(3,'0');
+    const partTitle=s.title.slice(0,180)+suffix;
+    const data=await api('evidence','POST',{kind,mime,dept,title:partTitle,tags:s.tags.slice(0,900)+' | session:'+s.id,consent:true});
+    const response=await fetch(data.url,{method:'PUT',headers:{'Content-Type':mime},body:blob,signal:AbortSignal.timeout(180000)});
+    if(!response.ok){let info;try{info=await response.json()}catch{}throw Error(info?.error||'Upload failed (HTTP '+response.status+')')}
+    state.textContent=mb(blob.size)+' · Saved to cloud';s.saved++;
+    // After a successful upload, download from storage rather than retaining all video in browser memory.
+    backup.href='/api/evidence/'+encodeURIComponent(data.id)+'/download';
+    URL.revokeObjectURL(url);
+   }catch(e){s.failed++;state.textContent=mb(blob.size)+' · PC ONLY — '+e.message+'. Download this part before leaving.';state.style.color='#c78f51';}
+   finally{s.pending--;render(s)}
+  });
+ }
+ function finish(s){
+  if(s.finishing)return;s.finishing=true;s.ending=true;clearInterval(s.ticker);
+  s.capture.getTracks().forEach(t=>t.stop());preview.srcObject=null;stop.disabled=true;
+  indicator.classList.remove('live');render(s);
+  s.queue.finally(()=>{
+   if(active!==s)return;
+   recording=false;active=null;start.disabled=false;stop.disabled=true;
+   indicator.textContent=s.failed?'STOPPED · SOME PARTS PC ONLY':'STOPPED · '+s.saved+' PART(S) SAVED';
+   details.textContent=s.saved+' saved to cloud · '+s.failed+' PC only · '+s.reason;
+   msg(s.failed?'Download every PC-only part before closing or refreshing.':'Bodycam session ended. All recorded parts uploaded.');
+  });
+ }
+ function stopSession(reason){
+  const s=active;if(!s||s.ending)return;
+  s.ending=true;s.reason=reason;stop.disabled=true;render(s);
+  if(s.rec?.state==='recording'||s.rec?.state==='paused')s.rec.stop();
+  else if(!s.rotating)finish(s);
+ }
+ function nextPart(s){
+  if(s.ending){finish(s);return}
+  let recorder;
+  try{recorder=new MediaRecorder(s.capture,{mimeType:mime,...(kind==='bodycam'?{videoBitsPerSecond:400000,audioBitsPerSecond:32000}:{})});}
+  catch(e){s.reason='Recorder error: '+e.message;finish(s);return}
+  const part=++s.part,parts=[];let bytes=0;s.bytes=0;s.rec=recorder;rec=recorder;s.rotating=false;
+  recorder.ondataavailable=e=>{
+   if(!e.data.size)return;parts.push(e.data);bytes+=e.data.size;s.bytes=bytes;render(s);
+   if(bytes>=TARGET&&!s.ending&&recorder.state==='recording'){s.rotating=true;recorder.stop()}
+  };
+  recorder.onerror=e=>{s.reason='Recorder error: '+(e.error?.message||'capture interrupted');s.ending=true;if(recorder.state!=='inactive')recorder.stop();};
+  recorder.onstop=()=>{
+   const blob=new Blob(parts,{type:mime});parts.length=0;
+   if(blob.size)savePart(s,blob,part);
+   if(s.ending||!s.rotating||!s.capture.getTracks().some(t=>t.kind===(kind==='bodycam'?'video':'audio')&&t.readyState==='live')){
+    if(!s.ending)s.reason='Screen sharing or recording ended';finish(s);return;
+   }
+   // Start an independent WebM recording using the same shared window. No new sharing prompt.
+   nextPart(s);
+  };
+  try{recorder.start(1000);render(s)}catch(e){s.reason='Recorder start failed: '+e.message;finish(s)}
+ }
+ const start=btn(x,kind==='bodycam'?'Start Bodycam':'Start RTO',async()=>{
+  if(starting||active||recording)return;if(!consent.checked)throw Error('Consent is required');
+  starting=true;recording=true;start.disabled=true;let capture;
+  try{
+   capture=kind==='bodycam'?await navigator.mediaDevices.getDisplayMedia({video:{width:{ideal:640,max:640},height:{ideal:360,max:360},frameRate:{ideal:30,max:30}},audio:true}):await navigator.mediaDevices.getUserMedia({audio:true});
+   if(kind==='bodycam'&&capture.getVideoTracks()[0]?.getSettings().displaySurface!=='window')throw Error('Select a Roblox application window, not a screen or tab.');
+   if(!MediaRecorder.isTypeSupported(mime))throw Error('WebM recording is not supported by this browser');
+   stream=capture;preview.srcObject=capture;
+   const s={capture,started:Date.now(),title:title.value.trim()||'Untitled recording',tags:tags.value,id:crypto.randomUUID(),part:0,bytes:0,saved:0,pending:0,failed:0,queue:Promise.resolve(),ending:false,rotating:false,finishing:false,reason:'Stopped by user'};
+   active=s;stop.disabled=false;indicator.classList.add('live');
+   capture.getTracks().filter(t=>t.kind===(kind==='bodycam'?'video':'audio')).forEach(t=>t.onended=()=>{if(active===s)stopSession('Screen sharing or microphone ended')});
+   s.ticker=setInterval(()=>render(s),1000);nextPart(s);msg('● RECORDING — parts upload automatically. Keep this tab open.');
+  }catch(e){capture?.getTracks().forEach(t=>t.stop());preview.srcObject=null;recording=false;active=null;start.disabled=false;throw e}
+  finally{starting=false}
+ });start.className='record-start';
+ const stop=btn(x,'Stop & upload',()=>stopSession('Stopped by user'));stop.className='record-stop';stop.disabled=true;
+ btn(x,'← Back to department',()=>department(dept));
+}
 
 function saveLocal(parent,blob,name){const url=URL.createObjectURL(blob);const a=el('a','Save to PC',parent);a.className='btn';a.href=url;a.download='FSRP-'+name+'-'+new Date().toISOString().replace(/[:.]/g,'-')+'.webm';return a;}
 async function radio(){
@@ -180,7 +280,7 @@ function retentionTimer(card,created){
  tick();return tick;
 }
 
-async function evidence(dept,root){let p=root||page(dept?names[dept]+' · Recordings':(me.admin?'All recordings':'My recordings'));if(!root&&dept)btn(p,'← Back to department',()=>department(dept));let x=panel(p,dept&&junior[dept]?'Bodycam recordings':'Find recordings');let bar=el('div',undefined,x);bar.className='toolbar';let search=field(bar,'Name, ID, tags…'),from=field(bar,'From','date'),to=field(bar,'To','date'),status=select(bar,['all','active','archived']),deptFilter=!dept&&me.admin?select(bar,['All departments','FHP','HCSO','TPD','CIV']):null;let list=el('div',undefined,x),sequence=0,ticks=[];const timer=setInterval(()=>{if(!list.isConnected){clearInterval(timer);return}for(const tick of ticks)tick()},1000);search.className='search-wide';async function load(){let ticket=++sequence,rows=await api('evidence?'+new URLSearchParams({q:search.value,from:from.value,to:to.value,status:status.value}));if(ticket!==sequence)return;if(dept)rows=rows.filter(r=>r.dept===dept&&(!junior[dept]||r.kind==='bodycam'));if(deptFilter&&deptFilter.value!=='All departments')rows=rows.filter(r=>r.dept===deptFilter.value);list.replaceChildren();ticks=[];el('p',rows.length+' recording(s) · automatically deleted after 14 days',list);for(let r of rows){let y=panel(list,r.title);el('p',`${r.kind.toUpperCase()} · ${r.dept} · ${r.username} · ${new Date(r.created).toLocaleString()}`,y);el('p',`${r.archived?'ARCHIVED':'ACTIVE'} · ${r.id} · ${r.tags||'No tags'}`,y);ticks.push(retentionTimer(y,r.created));let controls=el('div',undefined,y);controls.className='actions';let playback=el('div',undefined,y);btn(controls,'Play recording',async()=>{let z=await api('evidence/'+r.id+'/play');playback.replaceChildren();let v=el(r.kind==='bodycam'?'video':'audio',undefined,playback);v.controls=true;v.src=z.url;});let download=el('a','Save to PC',controls);download.className='btn';download.style.margin='0';download.style.display='inline-flex';download.style.alignItems='center';download.href='/api/evidence/'+encodeURIComponent(r.id)+'/download';download.download='FSRP-'+r.kind+'-'+r.id+'.webm';btn(controls,r.archived?'Restore':'Archive',async()=>{await api('evidence/'+r.id,'PATCH',{archived:!r.archived});await load()});if(me.owner){const remove=btn(controls,'Delete permanently',async()=>{if(!confirm('Confirmation 1 of 3: Permanently delete '+r.title+'?'))return;let first=await api('evidence/'+r.id+'/delete-confirm','POST',{stage:1,confirm:true});if(!confirm('Confirmation 2 of 3: This removes the cloud file and database entry. It cannot be undone. Continue?'))return;let second=await api('evidence/'+r.id+'/delete-confirm','POST',{stage:2,acknowledge:true,token:first.token});if(prompt('Confirmation 3 of 3: Type DELETE to permanently remove this recording.')!=='DELETE')return;remove.disabled=true;try{await api('evidence/'+r.id,'DELETE',{stage:3,confirmation:'DELETE',token:second.token});await load();msg('Recording permanently deleted.')}finally{remove.disabled=false}});remove.className='record-stop';}}}liveSearch(search,load);for(let f of [from,to,status,deptFilter].filter(Boolean))f.onchange=()=>load().catch(e=>msg(e.message));btn(bar,'Search',load);await load()}
+async function evidence(dept,root){let p=root||page(dept?names[dept]+' · Recordings':(me.admin?'All recordings':'My recordings'));if(!root&&dept)btn(p,'← Back to department',()=>department(dept));let x=panel(p,dept&&junior[dept]?'Bodycam recordings':'Find recordings');let bar=el('div',undefined,x);bar.className='toolbar';let search=field(bar,'Name, ID, tags…'),from=field(bar,'From','date'),to=field(bar,'To','date'),status=select(bar,['all','active','archived']),deptFilter=!dept&&me.admin?select(bar,['All departments','FHP','HCSO','TPD','CIV']):null;let list=el('div',undefined,x),sequence=0,ticks=[];const timer=setInterval(()=>{if(!list.isConnected){clearInterval(timer);return}for(const tick of ticks)tick()},1000);search.className='search-wide';async function load(){let ticket=++sequence,rows=await api('evidence?'+new URLSearchParams({q:search.value,from:from.value,to:to.value,status:status.value}));if(ticket!==sequence)return;if(dept)rows=rows.filter(r=>r.dept===dept&&(!junior[dept]||r.kind==='bodycam'));if(deptFilter&&deptFilter.value!=='All departments')rows=rows.filter(r=>r.dept===deptFilter.value);list.replaceChildren();ticks=[];el('p',rows.length+' recording(s) · automatically deleted after 7 days',list);for(let r of rows){let y=panel(list,r.title);el('p',`${r.kind.toUpperCase()} · ${r.dept} · ${r.username} · ${new Date(r.created).toLocaleString()}`,y);el('p',`${r.archived?'ARCHIVED':'ACTIVE'} · ${r.id} · ${r.tags||'No tags'}`,y);ticks.push(retentionTimer(y,r.created));let controls=el('div',undefined,y);controls.className='actions';let playback=el('div',undefined,y);btn(controls,'Play recording',async()=>{let z=await api('evidence/'+r.id+'/play');playback.replaceChildren();let v=el(r.kind==='bodycam'?'video':'audio',undefined,playback);v.controls=true;v.src=z.url;});let download=el('a','Save to PC',controls);download.className='btn';download.style.margin='0';download.style.display='inline-flex';download.style.alignItems='center';download.href='/api/evidence/'+encodeURIComponent(r.id)+'/download';download.download='FSRP-'+r.kind+'-'+r.id+'.webm';btn(controls,r.archived?'Restore':'Archive',async()=>{await api('evidence/'+r.id,'PATCH',{archived:!r.archived});await load()});if(me.owner){const remove=btn(controls,'Delete permanently',async()=>{if(!confirm('Confirmation 1 of 3: Permanently delete '+r.title+'?'))return;let first=await api('evidence/'+r.id+'/delete-confirm','POST',{stage:1,confirm:true});if(!confirm('Confirmation 2 of 3: This removes the cloud file and database entry. It cannot be undone. Continue?'))return;let second=await api('evidence/'+r.id+'/delete-confirm','POST',{stage:2,acknowledge:true,token:first.token});if(prompt('Confirmation 3 of 3: Type DELETE to permanently remove this recording.')!=='DELETE')return;remove.disabled=true;try{await api('evidence/'+r.id,'DELETE',{stage:3,confirmation:'DELETE',token:second.token});await load();msg('Recording permanently deleted.')}finally{remove.disabled=false}});remove.className='record-stop';}}}liveSearch(search,load);for(let f of [from,to,status,deptFilter].filter(Boolean))f.onchange=()=>load().catch(e=>msg(e.message));btn(bar,'Search',load);await load()}
 async function people(){let p=page('Members'),x=panel(p,'Search members'),search=field(x,'Discord username, ID, Roblox…'),list=el('div',undefined,x),seq=0;async function load(){let n=++seq,rows=await api('people?q='+encodeURIComponent(search.value));if(n!==seq)return;list.replaceChildren();for(let r of rows){let y=panel(list,r.display+' (@'+r.username+')');el('p',r.id+(r.owner?' · OWNER':''),y);for(let m of r.memberships)el('p',m.dept+' · '+m.rank,y);if(r.owner)continue;let rb=field(y,'Roblox username');rb.value=r.roblox||'';btn(y,'Save Roblox username',async()=>{await api('people/'+r.id,'PATCH',{roblox:rb.value});msg('Saved')});btn(y,r.archived?'Restore access':'Suspend access',async()=>{await api('people/'+r.id,'PATCH',{archived:!r.archived});await load()});if(me.owner)btn(y,r.memberships.some(m=>m.dept==='DA')?'Remove administration':'Grant administration',async()=>{await api('people/'+r.id,'PATCH',{dept:'DA',remove:r.memberships.some(m=>m.dept==='DA')});await load()});}}liveSearch(search,load);await load()}
 async function owners(){let p=page('Owners'),x=panel(p,'Ownership · maximum 4'),data=await api('owners');el('p','Primary Owner: '+data.primary,x);for(let id of data.additional){let row=el('div',undefined,x);row.className='member-row';el('strong',id,row);if(me.primaryOwner)btn(row,'Remove Owner',async()=>{if(confirm('Remove this Owner?')){await api('owners','POST',{id,remove:true});await owners()}})}if(me.primaryOwner&&data.additional.length<3){let id=field(x,'Registered Discord user ID');btn(x,'Add Owner',async()=>{await api('owners','POST',{id:id.value.trim()});await owners()})}el('p','Only the primary Owner can grant or remove ownership. New Owners must sign in first.',x)}
 const staff=['Patrol Staff','Supervisory Staff','Command Staff','Department Leadership'];const junior={FHP:staff.slice(0,3),HCSO:staff.slice(0,3),TPD:staff.slice(0,3)};

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import {pipeline} from 'node:stream/promises';
 import express from 'express'; import session from 'express-session'; import pg from 'pg'; import connectPg from 'connect-pg-simple'; import {randomUUID,randomBytes} from 'node:crypto'; import {Client,GatewayIntentBits} from 'discord.js'; import {S3Client,PutObjectCommand,GetObjectCommand,HeadObjectCommand,DeleteObjectCommand} from '@aws-sdk/client-s3'; import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
 const E=process.env; for(const k of ['BASE_URL','DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET','OWNER_ID','SESSION_SECRET','DATABASE_URL','S3_BUCKET']) if(!E[k]) throw Error('Missing '+k);
 const pool=new pg.Pool({connectionString:E.DATABASE_URL}); const q=(s,p=[])=>pool.query(s,p); const app=express(); app.set('trust proxy',1); app.use(express.json({limit:'64kb'}));
@@ -63,7 +64,57 @@ app.put('/api/evidence/:id/upload',express.raw({type:['video/webm','audio/webm']
  await q('UPDATE evidence SET ready=true WHERE id=$1',[x.id]);await audit(r.u.id,'recording uploaded',x.id);s.sendStatus(204);
 }));
 app.post('/api/evidence/:id/finish',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND author=$2 AND created > now()-interval '7 days'",[r.params.id,r.u.id])).rows[0];if(!x)return s.sendStatus(404);const h=await s3.send(new HeadObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}));if(!h.ContentLength)return s.sendStatus(400);await q('UPDATE evidence SET ready=true WHERE id=$1',[x.id]);await audit(r.u.id,'recording uploaded',x.id);s.sendStatus(204);}));
-app.get('/api/evidence/:id/play',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '7 days'",[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);await audit(r.u.id,'recording accessed',x.id);s.json({url:await getSignedUrl(s3,new GetObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}),{expiresIn:900})});}));
+// Keep the storage bucket private. All native video seeking requests pass the same
+// permission and retention checks as the original playback and download routes.
+app.get('/api/evidence/:id/play',route(async(r,s)=>{
+ const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '7 days'",[r.params.id])).rows[0];
+ if(!x||!view(r.u,x))return s.sendStatus(404);
+ await audit(r.u.id,'recording accessed',x.id);
+ s.set('Cache-Control','private, no-store');s.json({url:'/api/evidence/'+encodeURIComponent(x.id)+'/stream'});
+}));
+app.get('/api/evidence/:id/stream',route(async(r,s)=>{
+ const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '7 days'",[r.params.id])).rows[0];
+ if(!x||!view(r.u,x))return s.sendStatus(404);
+ if(!['video/webm','audio/webm'].includes(x.mime))return s.sendStatus(415);
+ const controller=new AbortController();
+ const close=()=>{if(!s.writableEnded)controller.abort()};s.on('close',close);
+ let obj;
+ try{
+  const options={abortSignal:controller.signal};
+  const key={Bucket:E.S3_BUCKET,Key:x.object_key};
+  const meta=await s3.send(new HeadObjectCommand(key),options);
+  const total=Number(meta.ContentLength);
+  if(!Number.isSafeInteger(total)||total<=0)return s.sendStatus(404);
+  s.set({'Accept-Ranges':'bytes','Cache-Control':'private, no-store','Content-Type':x.mime,'X-Content-Type-Options':'nosniff'});
+  let start=0,end=total-1,partial=false;
+  if(r.get('range')){
+   const match=/^bytes=(\d*)-(\d*)$/.exec(r.get('range'));
+   const invalid=()=>s.status(416).set('Content-Range','bytes */'+total).end();
+   if(!match||(!match[1]&&!match[2]))return invalid();
+   if(!match[1]){const suffix=Number(match[2]);if(!Number.isSafeInteger(suffix)||suffix<=0)return invalid();start=Math.max(0,total-suffix)}
+   else{start=Number(match[1]);if(match[2])end=Math.min(Number(match[2]),total-1);if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>=total||end<start)return invalid()}
+   partial=true;
+  }
+  const length=end-start+1,contentRange=`bytes ${start}-${end}/${total}`;
+  if(r.method==='HEAD'){
+   s.status(partial?206:200);if(partial)s.set('Content-Range',contentRange);return s.set('Content-Length',String(length)).end();
+  }
+  await audit(r.u.id,'recording streamed',x.id);
+  obj=await s3.send(new GetObjectCommand({...key,...(partial?{Range:`bytes=${start}-${end}`}:{})}),options);
+  if(!obj.Body||Number(obj.ContentLength)!==length||(partial&&obj.ContentRange!==contentRange&&!(start===0&&end===total-1&&!obj.ContentRange))){
+   obj.Body?.destroy?.();return s.status(502).type('application/json').json({error:'Storage did not return the requested byte range'});
+  }
+  if(controller.signal.aborted){obj.Body.destroy?.();return}
+  s.status(partial?206:200);if(partial)s.set('Content-Range',contentRange);
+  s.set('Content-Length',String(length));
+  await pipeline(obj.Body,s);
+ }catch(e){
+  obj?.Body?.destroy?.();
+  if(controller.signal.aborted||s.destroyed)return;
+  console.error('Recording stream failed:',e.name||'StorageError');
+  if(s.headersSent)s.destroy();else s.removeHeader('Content-Length');s.removeHeader('Content-Range');if(!s.headersSent&&!s.destroyed)s.status(502).type('application/json').json({error:'Recording playback unavailable'});
+ }finally{s.removeListener('close',close)}
+}));
 app.get('/api/evidence/:id/download',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '7 days'",[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);const obj=await s3.send(new GetObjectCommand({Bucket:E.S3_BUCKET,Key:x.object_key}));await audit(r.u.id,'recording downloaded',x.id);s.set('Cache-Control','private, no-store');s.attachment('FSRP-'+x.kind+'-'+x.id+'.webm');s.type(x.mime);obj.Body.on('error',()=>s.destroy());obj.Body.pipe(s)}));
 app.patch('/api/evidence/:id',route(async(r,s)=>{const x=(await q("SELECT * FROM evidence WHERE id=$1 AND ready=true AND created > now()-interval '7 days'",[r.params.id])).rows[0];if(!x||!view(r.u,x))return s.sendStatus(404);await q('UPDATE evidence SET archived=$2 WHERE id=$1',[x.id,r.body.archived===true]);await audit(r.u.id,r.body.archived?'archived':'restored',x.id);s.sendStatus(204);}));
 app.get('/api/audit',async(r,s)=>{if(!admin(r.u))return s.sendStatus(403);s.json((await q('SELECT * FROM audit ORDER BY created DESC LIMIT 500')).rows);});
